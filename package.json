@@ -47,7 +47,7 @@
     "husky": "^9.1.7",
     "jest": "^30.5.2",
     "oxlint": "1.95.0",
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.2",
     "typescript": "^7.0.2"
   },
   "packageManager": "pnpm@11.15.1"
