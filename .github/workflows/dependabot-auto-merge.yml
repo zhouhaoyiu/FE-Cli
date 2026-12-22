@@ -1,0 +1,127 @@
+name: Merge tested Dependabot updates
+
+on:
+  workflow_run:
+    workflows: ["Node.js CI"]
+    types: [completed]
+    branches: ['dependabot/**']
+
+permissions: {}
+
+jobs:
+  merge:
+    if: >-
+      github.repository_owner == 'zhouhaoyiu' &&
+      !github.event.repository.fork &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      pull-requests: read
+      statuses: read
+    steps:
+      # Read GitHub metadata only. Never check out or execute the pull request.
+      - name: Verify tests and merge the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import json
+          import os
+          import subprocess
+          import time
+          from urllib.parse import urlencode
+
+          event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+          repo = event["repository"]
+          run = event["workflow_run"]
+          slug = repo["full_name"]
+          api = f"repos/{slug}"
+          sha = run["head_sha"]
+          branch = run["head_branch"]
+          base = repo["default_branch"]
+
+
+          def stop(message):
+              print(message)
+              raise SystemExit(0)
+
+
+          def request(path, *args):
+              return json.loads(subprocess.check_output(["gh", "api", path, *args]))
+
+
+          # Only trust the completed test workflow from a branch in this repository.
+          if (repo["fork"] or repo["archived"] or repo["owner"]["id"] != 67226385
+                  or slug != os.environ["GITHUB_REPOSITORY"]
+                  or run["event"] != "pull_request" or run["conclusion"] != "success"
+                  or run["head_repository"]["id"] != repo["id"]
+                  or not branch.startswith("dependabot/") or (run.get("path") or event["workflow"]["path"]) != ".github/workflows/node.js.yml"):
+              stop("Ineligible workflow run.")
+
+          params = urlencode({"state": "open", "base": base, "head": f'{repo["owner"]["login"]}:{branch}'})
+          pulls = request(f"{api}/pulls?{params}")
+          if len(pulls) != 1:
+              stop("No unique open pull request for this branch.")
+          pr = pulls[0]
+          if (pr["user"]["id"] != 49699333 or pr["user"]["login"] != "dependabot[bot]"
+                  or pr["draft"] or pr["head"]["sha"] != sha or pr["head"]["repo"]["id"] != repo["id"]):
+              stop("Not a current Dependabot update.")
+
+          # Require the test steps themselves, including every matrix variant.
+          required = {'Run pnpm run test': 2}
+          jobs = request(f"{api}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100")
+          if (len({j["name"] for j in jobs["jobs"]}) < 2 or len(jobs["jobs"]) != jobs["total_count"]
+                  or any(j["head_sha"] != sha or j["conclusion"] != "success" for j in jobs["jobs"])):
+              stop("The complete CI run has not passed.")
+          for step, count in required.items():
+              passed = sum(any(s["name"] == step and s["conclusion"] == "success"
+                               for s in j["steps"]) for j in jobs["jobs"])
+              if passed < count:
+                  stop(f"Missing successful tests for {step} ({passed}/{count}).")
+
+          # Other checks, such as CodeQL, may finish after the test workflow.
+          query = """
+          query($owner:String!, $name:String!, $number:Int!) {
+            repository(owner:$owner, name:$name) {
+              pullRequest(number:$number) {
+                state isDraft baseRefName headRefOid mergeable mergeStateStatus reviewDecision
+                commits(last:1) { nodes { commit { oid statusCheckRollup { state } } } }
+              }
+            }
+          }
+          """
+          for attempt in range(30):
+              if attempt:
+                  time.sleep(15)
+              result = request("graphql", "-f", f"query={query}", "-f", f"owner={repo['owner']['login']}",
+                               "-f", f"name={repo['name']}", "-F", f"number={pr['number']}")
+              current = result["data"]["repository"]["pullRequest"]
+              commit = current["commits"]["nodes"][0]["commit"]
+              if (current["state"] != "OPEN" or current["isDraft"] or current["baseRefName"] != base
+                      or current["headRefOid"] != sha or commit["oid"] != sha
+                      or current["reviewDecision"] in ("REVIEW_REQUIRED", "CHANGES_REQUESTED")
+                      or current["mergeable"] == "CONFLICTING"):
+                  stop("Pull request changed or needs review.")
+              checks = (commit["statusCheckRollup"] or {}).get("state")
+              if checks in ("FAILURE", "ERROR"):
+                  stop("A check failed.")
+              if (checks == "SUCCESS" and current["mergeable"] == "MERGEABLE"
+                      and current["mergeStateStatus"] == "CLEAN"):
+                  latest = request(f"{api}/actions/runs/{run['id']}")
+                  if (latest["run_attempt"] != run["run_attempt"] or latest["conclusion"] != "success"
+                          or latest["head_sha"] != sha or latest["path"] != ".github/workflows/node.js.yml"):
+                      stop("The test workflow was rerun.")
+                  methods = {"merge": "allow_merge_commit", "squash": "allow_squash_merge", "rebase": "allow_rebase_merge"}
+                  method = next(m for m, option in methods.items() if repo.get(option, m == "merge"))
+                  merged = request(f"{api}/pulls/{pr['number']}/merge", "-X", "PUT",
+                                   "-f", f"sha={sha}", "-f", f"merge_method={method}")
+                  if not merged["merged"]:
+                      raise RuntimeError("GitHub declined the merge.")
+                  stop(f"Merged #{pr['number']} at {merged['sha']}.")
+          stop("Checks or branch rules still pending. Leaving the pull request open.")
